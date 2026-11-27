@@ -1,4 +1,11 @@
 
+> **`backlink_customers/`** — a separate Python tool added on the `v2` branch.
+> It mines the DataForSEO Backlinks API to infer which businesses are
+> *customers* of a given vertical SaaS vendor, on the premise that a site
+> linking to a vendor's login/portal/booking page is probably using that
+> vendor's product. Unrelated to the Go/PHP email scraper below; see
+> [`backlink_customers/README.md`](backlink_customers/README.md).
+
 # scrape.sh
 
 Wrapper for https://github.com/lawzava/scrape to scrape a TSV (tab seperated file) of 

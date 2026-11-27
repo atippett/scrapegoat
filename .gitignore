@@ -8,3 +8,11 @@ stage
 *.snap*
 *.bz2
 data
+
+# backlink_customers (Python)
+.env
+raw/
+customers.csv
+__pycache__/
+*.pyc
+.venv/
