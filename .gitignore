@@ -16,3 +16,6 @@ customers.csv
 __pycache__/
 *.pyc
 .venv/
+
+# transport artifacts (patch exports, not part of the branch)
+*.patch
