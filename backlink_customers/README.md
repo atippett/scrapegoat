@@ -77,7 +77,7 @@ python3 backlink_customers.py
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--vendors PATH` | `vendors.csv` | Vendor list to run |
+| `--vendors PATH` | `vendors.yaml` | Vendor config to run |
 | `--limit N` | `1000` | Rows per API request (capped at the API max of 1000) |
 | `--max-rows N` | unlimited | Stop paging after N total rows per vendor |
 | `--sandbox` | off | Hit `sandbox.dataforseo.com` instead of production |
@@ -116,13 +116,20 @@ rate-limit risk for no real gain.
 
 ## Adding vendors
 
-`vendors.csv` has three columns:
+Vendors live in `vendors.yaml`. Each entry becomes one API query:
 
-| Column | Example | Purpose |
-| --- | --- | --- |
-| `vendor_name` | `EZFacility` | Display name, copied into the output CSV |
-| `vendor_domain` | `ezfacility.com` | The backlink `target` — the vendor's root domain, no `www.`, no scheme |
-| `brand_keyword` | `ezfacility` | The brand token used for noise filtering |
+| Key | Required | Example | Purpose |
+| --- | --- | --- | --- |
+| `domain` | yes | `ezfacility.com` | The backlink `target` — no `www.`, no scheme |
+| `name` | no | `EZFacility` | Display name, copied into the output CSV. Defaults to `domain` |
+| `brand_keyword` | no | `ezfacility` | Brand token used for noise filtering. Defaults to the first label of the registrable domain |
+| `limit` | no | `100` | Rows per request (max 1000). Overrides `defaults.limit` |
+| `max_rows` | no | `100` | Stop paging after this many rows. Overrides `defaults.max_rows` |
+| `enabled` | no | `false` | Skip the entry without deleting it |
+
+A top-level `defaults:` block sets `limit` / `max_rows` for every vendor.
+Precedence is **command line > per-vendor > `defaults:` > built-in**, so
+`--limit 100` caps a whole run regardless of what the file says.
 
 `brand_keyword` does three jobs:
 
@@ -136,13 +143,42 @@ rate-limit risk for no real gain.
 Pick a distinctive lowercase token — the brand name without its TLD. Avoid
 generic words; a `brand_keyword` of `book` would filter out half the internet.
 
-Add one row per vendor:
+Add one entry per vendor:
 
-```csv
-vendor_name,vendor_domain,brand_keyword
-EZFacility,ezfacility.com,ezfacility
-Mindbody,mindbodyonline.com,mindbody
+```yaml
+defaults:
+  limit: 1000
+
+vendors:
+  - name: EZFacility
+    domain: ezfacility.com
+    brand_keyword: ezfacility
+
+  - name: Mindbody
+    domain: mindbodyonline.com
+    brand_keyword: mindbody
+    limit: 100
+    max_rows: 100
 ```
+
+### Root domain vs. application host
+
+Both are valid targets, and they are **not** interchangeable:
+
+- `ezfacility.com` — `include_subdomains` is always on, so this covers links
+  to `tms.ezfacility.com` too.
+- `tms.ezfacility.com` — the tenant/login host. The highest-precision customer
+  signal there is.
+
+It is tempting to run only the root and filter the output for the login host.
+That loses customers. `one_per_domain` keeps **one row per linking domain**, so
+a site that links to both the blog and the login page may surface as the blog
+link, and filtering afterward drops it entirely. Query the app host as its own
+entry when you want it.
+
+The classifier handles either form — `classify()` normalizes the target to its
+registrable domain, so the tenant-subdomain rule fires the same way whether you
+targeted the root or the subdomain.
 
 ## Classification rules
 

@@ -32,6 +32,7 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
 import requests
+import yaml
 from dotenv import load_dotenv
 
 # --------------------------------------------------------------------------- #
@@ -436,43 +437,105 @@ def classify(
 # --------------------------------------------------------------------------- #
 
 
-def load_vendors(path: Path, only_domain: Optional[str] = None) -> list[dict[str, str]]:
-    """Read vendors.csv -> [{vendor_name, vendor_domain, brand_keyword}, ...]."""
+def _as_positive_int(value: Any, where: str, field: str) -> Optional[int]:
+    """Coerce a YAML scalar to a positive int, or None. Reject nonsense loudly."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SystemExit(f"ERROR: {where}: '{field}' must be a whole number, got {value!r}")
+    if value <= 0:
+        raise SystemExit(f"ERROR: {where}: '{field}' must be greater than 0, got {value}")
+    return value
+
+
+def load_vendors(path: Path, only_domain: Optional[str] = None) -> list[dict[str, Any]]:
+    """Read vendors.yaml -> [{vendor_name, vendor_domain, brand_keyword, ...}].
+
+    Expected shape (a bare list of vendors is also accepted):
+
+        defaults:
+          limit: 1000          # rows per request
+          max_rows: null       # null / omitted = page until exhausted
+        vendors:
+          - name: EZFacility
+            domain: ezfacility.com
+            brand_keyword: ezfacility
+          - name: EZFacility TMS
+            domain: tms.ezfacility.com
+            brand_keyword: ezfacility
+            limit: 100         # per-vendor override of defaults
+            max_rows: 100
+            enabled: false     # skipped without deleting the entry
+
+    Per-vendor 'limit' and 'max_rows' are resolved here against 'defaults';
+    an explicit --limit / --max-rows on the command line overrides both and is
+    applied by the caller.
+    """
     if not path.is_file():
         raise SystemExit(f"ERROR: vendors file not found: {path}")
 
-    vendors: list[dict[str, str]] = []
-    with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        required = {"vendor_name", "vendor_domain", "brand_keyword"}
-        missing = required - set(reader.fieldnames or [])
-        if missing:
-            raise SystemExit(
-                f"ERROR: {path} is missing column(s): {', '.join(sorted(missing))}"
-            )
-        for row_number, row in enumerate(reader, start=2):
-            domain = strip_www(lower(row.get("vendor_domain")))
-            if not domain:
-                print(f"  warning: skipping {path}:{row_number} (no vendor_domain)")
-                continue
-            vendors.append(
-                {
-                    "vendor_name": (row.get("vendor_name") or domain).strip(),
-                    "vendor_domain": domain,
-                    "brand_keyword": lower(row.get("brand_keyword"))
-                    or registrable_domain(domain).split(".")[0],
-                }
-            )
+    try:
+        with path.open(encoding="utf-8") as handle:
+            doc = yaml.safe_load(handle)
+    except yaml.YAMLError as exc:
+        raise SystemExit(f"ERROR: {path} is not valid YAML: {exc}") from exc
+
+    if doc is None:
+        raise SystemExit(f"ERROR: {path} is empty")
+    if isinstance(doc, list):
+        doc = {"vendors": doc}
+    if not isinstance(doc, dict):
+        raise SystemExit(f"ERROR: {path} must be a mapping with a 'vendors:' key")
+
+    defaults = doc.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        raise SystemExit(f"ERROR: {path}: 'defaults' must be a mapping")
+    default_limit = _as_positive_int(defaults.get("limit"), f"{path}: defaults", "limit")
+    default_max_rows = _as_positive_int(
+        defaults.get("max_rows"), f"{path}: defaults", "max_rows"
+    )
+
+    raw_vendors = doc.get("vendors")
+    if not isinstance(raw_vendors, list) or not raw_vendors:
+        raise SystemExit(f"ERROR: {path} must contain a non-empty 'vendors:' list")
+
+    vendors: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw_vendors, start=1):
+        where = f"{path}: vendors[{index}]"
+        if not isinstance(entry, dict):
+            raise SystemExit(f"ERROR: {where} must be a mapping, got {type(entry).__name__}")
+
+        domain = strip_www(lower(entry.get("domain")))
+        if not domain:
+            raise SystemExit(f"ERROR: {where} is missing required key 'domain'")
+        if entry.get("enabled") is False:
+            print(f"  note: skipping {domain} (enabled: false)")
+            continue
+        if domain in seen:
+            raise SystemExit(f"ERROR: {where}: duplicate domain '{domain}'")
+        seen.add(domain)
+
+        vendors.append(
+            {
+                "vendor_name": str(entry.get("name") or domain).strip(),
+                "vendor_domain": domain,
+                "brand_keyword": lower(entry.get("brand_keyword"))
+                or registrable_domain(domain).split(".")[0],
+                "limit": _as_positive_int(entry.get("limit"), where, "limit")
+                or default_limit,
+                "max_rows": _as_positive_int(entry.get("max_rows"), where, "max_rows")
+                or default_max_rows,
+            }
+        )
 
     if only_domain:
         wanted = strip_www(lower(only_domain))
         vendors = [v for v in vendors if v["vendor_domain"] == wanted]
         if not vendors:
-            raise SystemExit(
-                f"ERROR: --vendor {only_domain} not found in {path}"
-            )
+            raise SystemExit(f"ERROR: --vendor {only_domain} not found in {path}")
     if not vendors:
-        raise SystemExit(f"ERROR: no vendors loaded from {path}")
+        raise SystemExit(f"ERROR: no enabled vendors loaded from {path}")
     return vendors
 
 
@@ -753,20 +816,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vendors",
         type=Path,
-        default=Path("vendors.csv"),
-        help="CSV of vendors (vendor_name,vendor_domain,brand_keyword).",
+        default=Path("vendors.yaml"),
+        help="YAML config listing the vendors to mine.",
     )
     parser.add_argument(
         "--limit",
         type=int,
-        default=MAX_ROWS_PER_REQUEST,
-        help=f"Rows per API request (capped at {MAX_ROWS_PER_REQUEST}).",
+        default=None,
+        help=(
+            f"Rows per API request (capped at {MAX_ROWS_PER_REQUEST}). "
+            "Overrides 'limit' in the YAML for every vendor. "
+            f"Default: the YAML value, else {MAX_ROWS_PER_REQUEST}."
+        ),
     )
     parser.add_argument(
         "--max-rows",
         type=int,
         default=None,
-        help="Stop paging after this many total rows per vendor (default: unlimited).",
+        help=(
+            "Stop paging after this many total rows per vendor. "
+            "Overrides 'max_rows' in the YAML. Default: the YAML value, "
+            "else unlimited."
+        ),
     )
     parser.add_argument(
         "--sandbox",
@@ -822,17 +893,16 @@ def read_credentials() -> tuple[str, str]:
     return login, password
 
 
-def do_dry_run(
-    vendors: list[dict[str, str]], base_url: str, limit: int, max_rows: Optional[int]
-) -> int:
+def do_dry_run(vendors: list[dict[str, Any]], base_url: str) -> int:
     url = base_url.rstrip("/") + BACKLINKS_PATH
     print("DRY RUN -- no network calls will be made.\n")
     print(f"Endpoint:    POST {url}")
     print("Auth:        HTTP Basic, login=<redacted> password=<redacted>")
     print(f"Timeout:     {REQUEST_TIMEOUT_SECONDS}s, retries: {MAX_ATTEMPTS} tries on 429/5xx")
-    print(f"Rows/req:    {limit}   max rows/vendor: {max_rows if max_rows else 'unlimited'}")
     print(f"Vendors:     {len(vendors)}\n")
     for vendor in vendors:
+        limit = vendor["limit"]
+        max_rows = vendor["max_rows"]
         payload = [
             build_task(
                 vendor["vendor_domain"], vendor["brand_keyword"],
@@ -840,6 +910,7 @@ def do_dry_run(
             )
         ]
         print(f"--- {vendor['vendor_name']} ({vendor['vendor_domain']}) page 1 ---")
+        print(f"    rows/req: {limit}   max rows: {max_rows if max_rows else 'unlimited'}")
         print(json.dumps(payload, indent=2))
         follow_up = [
             build_task(
@@ -856,20 +927,29 @@ def do_dry_run(
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
 
-    limit = max(1, min(args.limit, MAX_ROWS_PER_REQUEST))
-    if args.limit > MAX_ROWS_PER_REQUEST:
-        print(f"note: --limit capped at {MAX_ROWS_PER_REQUEST} (API maximum)")
-    max_rows: Optional[int] = args.max_rows if args.max_rows and args.max_rows > 0 else None
     base_url = SANDBOX_BASE_URL if args.sandbox else PROD_BASE_URL
 
     vendors = load_vendors(args.vendors, args.vendor)
+
+    # Resolve rows-per-request and the row cap for each vendor.
+    # Precedence: command line > per-vendor YAML > defaults block > built-in.
+    cli_limit = args.limit
+    if cli_limit is not None and cli_limit > MAX_ROWS_PER_REQUEST:
+        print(f"note: --limit capped at {MAX_ROWS_PER_REQUEST} (API maximum)")
+    for vendor in vendors:
+        chosen = cli_limit if cli_limit is not None else vendor.get("limit")
+        vendor["limit"] = max(
+            1, min(chosen or MAX_ROWS_PER_REQUEST, MAX_ROWS_PER_REQUEST)
+        )
+        chosen_max = args.max_rows if args.max_rows is not None else vendor.get("max_rows")
+        vendor["max_rows"] = chosen_max if chosen_max and chosen_max > 0 else None
 
     # Credentials are validated even for --dry-run so that a dry run proves the
     # whole setup, but they are never printed.
     login, password = read_credentials()
 
     if args.dry_run:
-        return do_dry_run(vendors, base_url, limit, max_rows)
+        return do_dry_run(vendors, base_url)
 
     if args.sandbox:
         print("Using SANDBOX endpoint -- responses are synthetic.\n")
@@ -884,7 +964,12 @@ def main(argv: Optional[list[str]] = None) -> int:
               f"brand='{vendor['brand_keyword']}'")
         try:
             items, pages, total_count, cost = fetch_vendor(
-                session, base_url, vendor, limit, max_rows, args.raw_dir
+                session,
+                base_url,
+                vendor,
+                vendor["limit"],
+                vendor["max_rows"],
+                args.raw_dir,
             )
         except RuntimeError as exc:
             print(f"  ERROR: {exc}", file=sys.stderr)

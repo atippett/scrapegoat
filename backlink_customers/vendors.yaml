@@ -1,0 +1,43 @@
+# Vendors to mine for customers.
+#
+# Each entry becomes one DataForSEO Backlinks query. A business whose site
+# links to the vendor's login / portal / booking page is probably a customer.
+#
+# Keys per vendor:
+#   domain         (required)  the target passed to the API. Either a root
+#                              domain (ezfacility.com) or a specific
+#                              application host (tms.ezfacility.com).
+#   name           (optional)  label used in output; defaults to the domain.
+#   brand_keyword  (optional)  used to filter the vendor's own domains out of
+#                              the results server-side, and to spot brand
+#                              variants (ezfacility.co.uk) and login-farm page
+#                              titles. Defaults to the first label of the
+#                              registrable domain.
+#   limit          (optional)  rows per request, max 1000.
+#   max_rows       (optional)  stop paging after this many rows. Omit for
+#                              "page until exhausted" -- see the cost note.
+#   enabled        (optional)  false skips the entry without deleting it.
+#
+# COST: DataForSEO bills per request AND per row. An entry with no max_rows
+# pages until the vendor's backlinks run out. Check total_count from a small
+# capped run before removing the cap.
+
+defaults:
+  limit: 1000
+  # max_rows: 1000        # uncomment to cap every vendor by default
+
+vendors:
+  # The marketing root. include_subdomains is always on, so this also covers
+  # links pointing at tms.ezfacility.com -- but one_per_domain keeps only ONE
+  # row per linking domain, so a site linking to both the blog and the login
+  # page may surface here as the blog link. That is why the app host below is
+  # worth querying separately rather than filtering these results.
+  - name: EZFacility
+    domain: ezfacility.com
+    brand_keyword: ezfacility
+
+  # The tenant/login host. Highest-precision customer signal: a link here is
+  # almost always a business sending its own staff or members into the product.
+  - name: EZFacility TMS
+    domain: tms.ezfacility.com
+    brand_keyword: ezfacility
